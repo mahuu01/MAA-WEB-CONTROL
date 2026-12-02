@@ -303,6 +303,24 @@ class CopilotRuntimeContractTest(unittest.TestCase):
 
         self.assertIs(adapter.last_start_wait, False)
 
+    def test_start_falls_back_when_multiple_profiles_exist(self):
+        adapter = RecordingAdapter(connected=False)
+        events = EventBus()
+        runner = MaaRunnerService(adapter, events)
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProfileStore(Path(directory) / "profiles")
+            store.save(Profile(name="daily-shoucai"))
+            store.save(Profile(name="daily-shualizhi"))
+            app = FastAPI()
+            app.include_router(create_api_router(store, runner, events, project_root=Path(directory)))
+            client = TestClient(app)
+            payload = client.post(
+                "/api/copilot/start",
+                json={"name": "x", "filename": "a.json"},
+            ).json()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(adapter.connect_calls, 1)
+
     def test_start_connects_when_adapter_not_connected(self):
         adapter, client = self._client(connected=False)
 
@@ -329,6 +347,75 @@ class CopilotRuntimeContractTest(unittest.TestCase):
         for call in adapter.append_calls:
             self.assertIn(call.type, core_types, f"{call.type} 不是 MaaCore 支持的任务类型")
         self.assertIs(adapter.last_start_wait, False)
+
+
+
+
+class PrtsSchemeAndSetTest(unittest.TestCase):
+    def test_resolve_prts_single_and_set_and_start_auto_resolves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = Path(directory)
+            store = ProfileStore(project_root / "profiles")
+            store.save(Profile(name="daily"))
+            adapter = RecordingAdapter(connected=True)
+            app = FastAPI()
+            app.include_router(create_api_router(
+                store,
+                MaaRunnerService(adapter, EventBus()),
+                EventBus(),
+                project_root=project_root,
+            ))
+
+            def fake_urlopen(req, timeout=15):
+                url = getattr(req, "full_url", str(req))
+                if "/set/get?id=59797" in url:
+                    payload = {"status_code": 200, "data": {"id": 59797, "name": "DS集", "description": "desc", "copilot_ids": [111125, 111128]}}
+                elif "/copilot/get/111125" in url:
+                    payload = {"status_code": 200, "data": {"id": 111125, "uploader": "u1", "content": json.dumps({"stage_name": "act56side_tr01", "doc": {"title": "DS-TR-1"}, "opers": [], "actions": [{}]})}}
+                elif "/copilot/get/111128" in url:
+                    payload = {"status_code": 200, "data": {"id": 111128, "uploader": "u2", "content": json.dumps({"stage_name": "act56side_01", "doc": {"title": "DS-1"}, "opers": [{"name": "德克萨斯", "skill": 1}], "actions": [{}]})}}
+                else:
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                class _Resp:
+                    def read(self):
+                        return json.dumps(payload).encode("utf-8")
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+                return _Resp()
+
+            with patch("app.copilot_resolver.urlrequest.urlopen", side_effect=fake_urlopen):
+                client = TestClient(app)
+                r_single = client.post("/api/copilot/resolve", json={"code": "prts://111125"})
+                self.assertEqual(r_single.status_code, 200)
+                p1 = r_single.json()
+                self.assertTrue(p1["ok"])
+                self.assertFalse(p1["is_set"])
+                self.assertTrue(p1["path"].endswith("maa-prts-111125.json"))
+
+                r_set = client.post("/api/copilot/resolve", json={"code": "prts://s59797"})
+                self.assertEqual(r_set.status_code, 200)
+                p2 = r_set.json()
+                self.assertTrue(p2["ok"])
+                self.assertTrue(p2["is_set"])
+                self.assertEqual(p2["set_id"], 59797)
+                self.assertEqual(len(p2["items"]), 2)
+                self.assertTrue(p2["items"][1]["path"].endswith("maa-prts-111128.json"))
+
+                # Even if an unresolved prts://s59797 was sent to /api/copilot/start, it auto-resolves!
+                r_start = client.post("/api/copilot/start", json={
+                    "name": "s59797",
+                    "profile_name": "daily",
+                    "task_type": "Copilot",
+                    "copilot_list": [{"filename": "prts://s59797", "stage_name": "s59797", "is_raid": False}],
+                })
+                self.assertEqual(r_start.status_code, 200)
+                self.assertTrue(r_start.json()["ok"])
+                clist = adapter.append_calls[0].params["copilot_list"]
+                self.assertEqual(len(clist), 2)
+                self.assertTrue(clist[0]["filename"].endswith("maa-prts-111125.json"))
 
 
 if __name__ == "__main__":

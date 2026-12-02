@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
 from .capabilities import build_capabilities
-from .copilot_resolver import CopilotResolveError, resolve as resolve_copilot
+from .copilot_resolver import CopilotResolveError, is_online_copilot_ref, resolve as resolve_copilot, resolve_entry as resolve_copilot_entry
 from .default_profiles import complete_profile_tasks
 from .diagnostics import build_log_archive
 from .events import EventBus
@@ -29,6 +29,7 @@ from .models import (
     RemoteControlConfig,
     AppendCall,
     CopilotJob,
+    CopilotListItem,
     CopilotResolveRequest,
     CopilotResolveResponse,
     CopilotStartRequest,
@@ -453,11 +454,25 @@ def create_api_router(
 
     @router.post("/copilot/start")
     async def start_copilot(request: CopilotStartRequest):
-        return await _start_copilot(runner, request, _resolve_tool_profile(store, runner, request.profile_name))
+        cache_dir = (project_root / "data" / "copilot_cache") if project_root else Path("data/copilot_cache")
+        return await _start_copilot(
+            runner,
+            request,
+            _resolve_tool_profile(store, runner, request.profile_name),
+            cache_dir=cache_dir,
+            resource_dirs=_copilot_resource_dirs(runner),
+        )
 
     @router.post("/copilot/run")
     async def run_copilot(job: CopilotJob):
-        return await _start_copilot(runner, _legacy_copilot_request(job), _resolve_status_profile(store, runner))
+        cache_dir = (project_root / "data" / "copilot_cache") if project_root else Path("data/copilot_cache")
+        return await _start_copilot(
+            runner,
+            _legacy_copilot_request(job),
+            _resolve_status_profile(store, runner),
+            cache_dir=cache_dir,
+            resource_dirs=_copilot_resource_dirs(runner),
+        )
 
     @router.post("/copilot/stop")
     async def stop_copilot():
@@ -469,11 +484,21 @@ def create_api_router(
     @router.post("/copilot/resolve")
     async def resolve_copilot_endpoint(request: CopilotResolveRequest):
         cache_dir = (project_root / "data" / "copilot_cache") if project_root else Path("data/copilot_cache")
+        res_dirs = _copilot_resource_dirs(runner)
         try:
-            path, info = await asyncio.to_thread(resolve_copilot, request.code, cache_dir)
+            resolved = await asyncio.to_thread(resolve_copilot_entry, request.code, cache_dir, res_dirs)
         except CopilotResolveError as exc:
             return CopilotResolveResponse(ok=False, message=str(exc))
-        return CopilotResolveResponse(ok=True, path=str(path), info=info)
+        if resolved.get("is_set"):
+            return CopilotResolveResponse(
+                ok=True,
+                is_set=True,
+                set_id=resolved.get("set_id"),
+                set_name=resolved.get("set_name", ""),
+                set_description=resolved.get("set_description", ""),
+                items=resolved.get("items", []),
+            )
+        return CopilotResolveResponse(ok=True, path=resolved["path"], info=resolved["info"])
 
     # ── Scheduler ──────────────────────────────────────────────────
 
@@ -610,20 +635,101 @@ async def ensure_adapter_connected(runner: MaaRunnerService, profile: Profile | 
         raise RuntimeError("连接模拟器失败，请检查连接设置。")
 
 
+def _copilot_resource_dirs(runner: MaaRunnerService) -> list[Path]:
+    core_dir = getattr(getattr(runner, "adapter", None), "_core_dir", None)
+    if isinstance(core_dir, Path):
+        res = core_dir / "resource"
+        if res.is_dir():
+            return [res]
+    return []
+
+
+def _resolve_copilot_request_sync(
+    request: CopilotStartRequest,
+    cache_dir: Path,
+    resource_dirs: list[Path],
+) -> CopilotStartRequest:
+    updated = request.model_copy(deep=True)
+    if updated.filename and is_online_copilot_ref(updated.filename):
+        resolved = resolve_copilot_entry(updated.filename, cache_dir, resource_dirs)
+        if resolved.get("is_set"):
+            items = resolved.get("items") or []
+            updated.filename = ""
+            updated.copilot_list = [
+                CopilotListItem(filename=item.path, stage_name=item.stage_code, is_raid=False)
+                for item in items
+            ]
+            if len(updated.copilot_list) > 1:
+                updated.formation = True
+        else:
+            updated.filename = resolved["path"]
+    if updated.copilot_list:
+        expanded: list[CopilotListItem] = []
+        for item in updated.copilot_list:
+            if item.filename and is_online_copilot_ref(item.filename):
+                resolved = resolve_copilot_entry(item.filename, cache_dir, resource_dirs)
+                if resolved.get("is_set"):
+                    for sub in resolved.get("items") or []:
+                        expanded.append(CopilotListItem(
+                            filename=sub.path,
+                            stage_name=sub.stage_code,
+                            is_raid=item.is_raid,
+                        ))
+                else:
+                    info = resolved["info"]
+                    stage = item.stage_name or info.stage_code or info.title or info.stage_name
+                    expanded.append(CopilotListItem(
+                        filename=resolved["path"],
+                        stage_name=stage,
+                        is_raid=item.is_raid,
+                    ))
+            else:
+                expanded.append(item)
+        updated.copilot_list = expanded
+    if updated.paradox_list:
+        expanded_p: list[str] = []
+        for entry in updated.paradox_list:
+            if entry and is_online_copilot_ref(entry):
+                resolved = resolve_copilot_entry(entry, cache_dir, resource_dirs)
+                if resolved.get("is_set"):
+                    expanded_p.extend(sub.path for sub in (resolved.get("items") or []))
+                else:
+                    expanded_p.append(resolved["path"])
+            else:
+                expanded_p.append(entry)
+        updated.paradox_list = expanded_p
+    return updated
+
+
 async def _start_copilot(
     runner: MaaRunnerService,
     request: CopilotStartRequest,
     profile: Profile | None = None,
+    *,
+    cache_dir: Path | None = None,
+    resource_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
     try:
-        call = _copilot_append_call(request)
+        resolved_req = request
+        if cache_dir is not None and (
+            (request.filename and is_online_copilot_ref(request.filename))
+            or any(item.filename and is_online_copilot_ref(item.filename) for item in request.copilot_list)
+            or any(entry and is_online_copilot_ref(entry) for entry in request.paradox_list)
+        ):
+            resolved_req = await asyncio.to_thread(
+                _resolve_copilot_request_sync,
+                request,
+                cache_dir,
+                resource_dirs or [],
+            )
+        call = _copilot_append_call(resolved_req)
         result = await runner.run_external(profile, call)
         return {
             **result,
-            "name": request.name,
+            "name": resolved_req.name,
             "task_type": call.type,
         }
-    except ValueError as exc:
+    except (ValueError, CopilotResolveError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         return {"ok": False, "message": str(exc), "task_type": request.task_type}
@@ -743,10 +849,11 @@ def _resolve_status_profile(store: ProfileStore, runner: MaaRunnerService) -> Pr
         except (FileNotFoundError, ValueError):
             pass
     names = store.list_names()
-    if len(names) != 1:
+    if not names:
         return None
+    pick = "daily-shoucai" if "daily-shoucai" in names else names[0]
     try:
-        return store.load(names[0])
+        return store.load(pick)
     except (FileNotFoundError, ValueError):
         return None
 

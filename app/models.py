@@ -187,6 +187,7 @@ class CopilotOperatorInfo(BaseModel):
 
 class CopilotInfo(BaseModel):
     stage_name: str = ""
+    stage_code: str = ""
     title: str = ""
     details: str = ""
     opers: list[CopilotOperatorInfo] = Field(default_factory=list)
@@ -198,6 +199,12 @@ class CopilotInfo(BaseModel):
     upstream_id: int | None = None
     rating_level: int | None = None
     uploader: str = ""
+
+
+class CopilotSetItem(BaseModel):
+    path: str
+    stage_code: str = ""
+    info: CopilotInfo
 
 
 class CopilotUploadRequest(BaseModel):
@@ -213,6 +220,11 @@ class CopilotResolveResponse(BaseModel):
     ok: bool
     path: str = ""
     info: CopilotInfo | None = None
+    is_set: bool = False
+    set_id: int | None = None
+    set_name: str = ""
+    set_description: str = ""
+    items: list[CopilotSetItem] = Field(default_factory=list)
     message: str = ""
 
 

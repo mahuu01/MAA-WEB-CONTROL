@@ -239,8 +239,15 @@ function renderCopilotInfoBlock() {
   if (!info) return "";
   const opers = Array.isArray(info.opers) ? info.opers : [];
   const sourceLabel = info.source === "prts.plus" ? `prts.plus #${info.upstream_id ?? "?"}` : "本地";
-  const segments = [
-    info.stage_name ? `关卡 ${escapeHtml(info.stage_name)}` : "",
+  const isSetInfo = Boolean(info.is_set);
+  const stageLabel = info.stage_code && info.stage_name && info.stage_code !== info.stage_name
+    ? `${info.stage_code} (${info.stage_name})`
+    : (info.stage_code || info.stage_name);
+  const segments = isSetInfo ? [
+    `作业集 ${info.set_count || 0} 关`,
+    info.title ? escapeHtml(truncate(info.title, 36)) : "",
+  ].filter(Boolean) : [
+    stageLabel ? `关卡 ${escapeHtml(stageLabel)}` : "",
     info.title ? escapeHtml(truncate(info.title, 28)) : "",
     `干员 ${opers.length}`,
     info.action_count ? `动作 ${info.action_count}` : "",
@@ -510,7 +517,30 @@ async function triggerCopilotResolve(text) {
   }
   if (seq !== copilotResolveSeq) return;
   COPILOT_STATE.resolveBusy = false;
-  if (result && result.ok && result.info) {
+  if (result && result.ok && result.is_set && Array.isArray(result.items)) {
+    COPILOT_STATE.useCopilotList = true;
+    COPILOT_STATE.form = true;
+    COPILOT_STATE.tasks = result.items.map((item) => ({
+      name: item.stage_code || item.info?.stage_code || item.info?.title || item.info?.stage_name || basenameWithoutExt(item.path) || "未命名",
+      path: item.path,
+      raid: false,
+      checked: true,
+    }));
+    COPILOT_STATE.resolvedPath = "";
+    COPILOT_STATE.resolveError = "";
+    COPILOT_STATE.resolvedInfo = {
+      is_set: true,
+      set_count: result.items.length,
+      source: "prts.plus",
+      upstream_id: result.set_id,
+      title: result.set_name || `作业集 #${result.set_id ?? ""}`,
+      details: result.set_description || "",
+      opers: [],
+    };
+    persistCopilotState();
+    renderCopilotView();
+    return;
+  } else if (result && result.ok && result.info) {
     COPILOT_STATE.resolvedInfo = result.info;
     COPILOT_STATE.resolvedPath = result.path || "";
     COPILOT_STATE.resolveError = "";
@@ -687,16 +717,51 @@ async function pasteCopilotText() {
   scheduleCopilotResolve();
 }
 
-// 作业集：剪贴板里每行/每个分号段视为一个作业，批量加入作业列表。
+// 作业集：支持 prts://s<id>、maa://<id>s 或多行/分号分隔的单作业神秘代码，逐条解析下载后加入作业列表。
 async function pasteCopilotSet() {
   const text = await readClipboardText();
   const entries = text.split(/[\r\n;]+/).map((item) => item.trim()).filter(Boolean);
   if (!entries.length) return;
-  if (!COPILOT_STATE.useCopilotList) COPILOT_STATE.useCopilotList = true;
-  entries.forEach((entry) => {
-    COPILOT_STATE.tasks.push({ name: basenameWithoutExt(entry) || entry, path: entry, raid: false, checked: true });
-  });
-  showNotice(`已添加 ${entries.length} 个作业到作业列表`, "success");
+  if (!COPILOT_STATE.useCopilotList) {
+    COPILOT_STATE.useCopilotList = true;
+    COPILOT_STATE.form = true;
+  }
+  let added = 0;
+  const failures = [];
+  for (const entry of entries) {
+    try {
+      const res = await api("/api/copilot/resolve", {
+        method: "POST",
+        body: JSON.stringify({ code: entry })
+      });
+      if (res && res.ok && res.is_set && Array.isArray(res.items)) {
+        res.items.forEach((item) => {
+          COPILOT_STATE.tasks.push({
+            name: item.stage_code || item.info?.stage_code || item.info?.title || item.info?.stage_name || basenameWithoutExt(item.path) || "未命名",
+            path: item.path,
+            raid: false,
+            checked: true,
+          });
+          added += 1;
+        });
+      } else if (res && res.ok && res.path) {
+        const info = res.info || {};
+        COPILOT_STATE.tasks.push({
+          name: info.stage_code || info.title || info.stage_name || basenameWithoutExt(res.path) || entry,
+          path: res.path,
+          raid: false,
+          checked: true,
+        });
+        added += 1;
+      } else {
+        failures.push(`${entry}: ${(res && res.message) || "解析失败"}`);
+      }
+    } catch (err) {
+      failures.push(`${entry}: ${err?.message || "请求失败"}`);
+    }
+  }
+  if (added > 0) showNotice(`已解析并添加 ${added} 个作业到作业列表`, "success");
+  if (failures.length) showNotice(`部分作业解析失败：${failures.join("；")}`, "error");
 }
 
 function basenameWithoutExt(path) {
@@ -713,7 +778,7 @@ function copilotUnavailable() {
 async function fireCopilotStart() {
   if (typeof api !== "function") return;
   const job = copilotStartPayload();
-  if (!job.filename && !job.copilot_list && !job.list) {
+  if (!job.filename && !(job.copilot_list && job.copilot_list.length) && !(job.list && job.list.length)) {
     COPILOT_STATE.launching = false;
     COPILOT_STATE.startError = "请先选择作业文件或填写神秘代码。";
     syncCopilotRunState(state.runnerState);
@@ -751,6 +816,7 @@ function copilotFilePath() {
 function copilotStartPayload() {
   const payload = {
     name: COPILOT_STATE.taskName || basenameWithoutExt(copilotFilePath()) || "copilot",
+    profile_name: (typeof state !== "undefined" && state.profile?.name) || "",
     task_type: copilotTaskType(),
     filename: copilotFilePath()
   };
