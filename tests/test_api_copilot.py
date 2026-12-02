@@ -352,6 +352,60 @@ class CopilotRuntimeContractTest(unittest.TestCase):
 
 
 class PrtsSchemeAndSetTest(unittest.TestCase):
+    def test_sanitize_elite_and_action_conflicts(self):
+        from app.copilot_resolver import resolve_entry, sanitize_copilot_data
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            res_dir = root / "resource"
+            res_dir.mkdir()
+            (res_dir / "battle_data.json").write_text(json.dumps({
+                "chars": {
+                    "char_124_kroos": {"name": "克洛丝", "rarity": 3},
+                    "char_002_amiya": {"name": "阿米娅", "rarity": 5},
+                }
+            }), encoding="utf-8")
+            raw_copilot = {
+                "stage_name": "act56side_04",
+                "opers": [
+                    {"name": "克洛丝", "skill": 2, "requirements": {"elite": 0, "skill_level": 7, "module": -1}},
+                    {"name": "阿米娅", "skill": 3, "requirements": {"elite": 0, "skill_level": 10}},
+                ],
+                "groups": [
+                    {"name": "奶盾", "opers": [{"name": "塞雷娅", "skill": 1, "requirements": {"elite": 0, "module": 1}}]}
+                ],
+                "actions": [
+                    {"type": "Skill", "name": "克洛丝", "location": [4, 2]},
+                    {"type": "Click", "rect": [10, 20, 30, 40], "location": [1, 2]},
+                ],
+            }
+            cleaned, changed = sanitize_copilot_data(raw_copilot, resource_dirs=[res_dir])
+            self.assertTrue(changed)
+            # 克洛丝 3星不能用2技能(降0)，但 skill_level=7 -> elite 需抬到 1
+            self.assertEqual(cleaned["opers"][0]["skill"], 0)
+            self.assertEqual(cleaned["opers"][0]["requirements"]["elite"], 1)
+            # 阿米娅 5星可用3技能 -> elite 需抬到 2
+            self.assertEqual(cleaned["opers"][1]["skill"], 3)
+            self.assertEqual(cleaned["opers"][1]["requirements"]["elite"], 2)
+            # 组内模组>0 -> elite 需抬到 2
+            self.assertEqual(cleaned["groups"][0]["opers"][0]["requirements"]["elite"], 2)
+            # 冲突的动作字段清理
+            self.assertNotIn("name", cleaned["actions"][0])
+            self.assertNotIn("location", cleaned["actions"][1])
+
+            # 写入缓存路径再经过 resolve_entry 自动修补
+            bad_file = root / "bad.json"
+            bad_file.write_text(json.dumps({
+                "stage_name": "act56side_04",
+                "difficulty": 2,
+                "opers": [{"name": "克洛丝", "requirements": {"elite": 0, "skill_level": 7}}],
+                "actions": [],
+            }), encoding="utf-8")
+            res = resolve_entry(str(bad_file), root / "cache", [res_dir])
+            self.assertFalse(res["is_set"])
+            fixed = json.loads(Path(res["path"]).read_text(encoding="utf-8"))
+            self.assertEqual(fixed["opers"][0]["requirements"]["elite"], 1)
+
     def test_resolve_prts_single_and_set_and_start_auto_resolves(self):
         with tempfile.TemporaryDirectory() as directory:
             project_root = Path(directory)

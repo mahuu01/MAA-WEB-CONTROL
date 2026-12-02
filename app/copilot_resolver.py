@@ -30,6 +30,16 @@ PRTS_PLUS_URL_PATTERNS = [
     re.compile(r"^\s*(\d{1,9})\s*$"),
 ]
 
+_BATTLE_DATA_CACHE: dict[Path, dict[str, tuple[str, int]]] = {}
+
+_LOC_CLEANUP_TYPES = {
+    "skill", "技能",
+    "retreat", "撤退",
+    "bullettime", "子弹时间",
+    "skillusage", "技能用法",
+}
+_CLICK_TYPES = {"click", "点击"}
+
 
 class CopilotResolveError(RuntimeError):
     """Raised when a copilot code cannot be resolved into a usable file."""
@@ -67,6 +77,165 @@ def is_online_copilot_ref(code: str) -> bool:
     return extract_copilot_set_id(code) is not None or extract_copilot_id(code) is not None
 
 
+def _load_operator_table(resource_dirs: list[Path] | None = None) -> dict[str, tuple[str, int]]:
+    merged: dict[str, tuple[str, int]] = {}
+    for res_dir in resource_dirs or []:
+        battle_file = res_dir / "battle_data.json"
+        if not battle_file.is_file():
+            continue
+        cached = _BATTLE_DATA_CACHE.get(battle_file)
+        if cached is None:
+            cached = {}
+            try:
+                raw = json.loads(battle_file.read_text(encoding="utf-8"))
+                chars = raw.get("chars") if isinstance(raw, dict) else {}
+                if isinstance(chars, dict):
+                    for cid, info in chars.items():
+                        if not isinstance(info, dict):
+                            continue
+                        rarity = info.get("rarity")
+                        if not isinstance(rarity, int):
+                            continue
+                        for key in ("name", "name_en", "name_jp", "name_kr", "name_tw"):
+                            val = info.get(key)
+                            if isinstance(val, str) and val.strip():
+                                prev = cached.get(val.strip())
+                                # Keep highest rarity entry for multi-form names (e.g. Amiya)
+                                if prev is None or rarity > prev[1]:
+                                    cached[val.strip()] = (str(cid), rarity)
+            except (OSError, json.JSONDecodeError):
+                cached = {}
+            _BATTLE_DATA_CACHE[battle_file] = cached
+        merged.update(cached)
+    return merged
+
+
+def sanitize_copilot_data(
+    data: dict[str, Any],
+    resource_dirs: list[Path] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Normalize copilot JSON fields using the same compatibility rules as MAA Windows GUI."""
+    if not isinstance(data, dict) or data.get("type") == "SSS":
+        return data, False
+
+    changed = False
+    oper_table = _load_operator_table(resource_dirs)
+
+    def _fix_oper(oper: Any) -> None:
+        nonlocal changed
+        if not isinstance(oper, dict):
+            return
+        name = _str(oper.get("name")).strip()
+        skill = oper.get("skill")
+        skill_int = int(skill) if isinstance(skill, int) and not isinstance(skill, bool) else 0
+        if name and name in oper_table:
+            cid, rarity = oper_table[name]
+            if (
+                (skill_int == 3 and rarity < 6 and cid != "char_002_amiya")
+                or (skill_int == 2 and rarity < 4)
+                or (skill_int == 1 and rarity < 3)
+            ):
+                oper["skill"] = 0
+                skill_int = 0
+                changed = True
+
+        req = oper.get("requirements")
+        req_dict = req if isinstance(req, dict) else None
+        skill_elite = max(0, skill_int - 1)
+        skill_level = req_dict.get("skill_level") if req_dict else 0
+        if not isinstance(skill_level, int) or isinstance(skill_level, bool):
+            skill_level = 0
+        if skill_level > 7:
+            skill_level_elite = 2
+        elif skill_level > 4:
+            skill_level_elite = 1
+        else:
+            skill_level_elite = 0
+        module = req_dict.get("module") if req_dict else None
+        module_elite = 2 if isinstance(module, int) and not isinstance(module, bool) and module > 0 else 0
+        elite_req = max(skill_elite, skill_level_elite, module_elite)
+
+        if elite_req > 0:
+            if req_dict is None:
+                oper["requirements"] = {"elite": elite_req}
+                changed = True
+            else:
+                cur_elite = req_dict.get("elite")
+                if not isinstance(cur_elite, int) or isinstance(cur_elite, bool) or cur_elite < elite_req:
+                    req_dict["elite"] = elite_req
+                    changed = True
+
+    opers_raw = data.get("opers")
+    if isinstance(opers_raw, list):
+        for oper in opers_raw:
+            _fix_oper(oper)
+
+    groups_raw = data.get("groups")
+    if isinstance(groups_raw, list):
+        for group in groups_raw:
+            if isinstance(group, dict) and isinstance(group.get("opers"), list):
+                for oper in group["opers"]:
+                    _fix_oper(oper)
+
+    actions_raw = data.get("actions")
+    if isinstance(actions_raw, list):
+        for action in actions_raw:
+            if not isinstance(action, dict):
+                continue
+            atype = _str(action.get("type") or "Deploy").strip().lower()
+            if atype in _LOC_CLEANUP_TYPES:
+                if action.get("location") is not None and (action.get("name") is not None or action.get("role") is not None):
+                    action.pop("name", None)
+                    action.pop("role", None)
+                    changed = True
+            elif atype in _CLICK_TYPES:
+                if action.get("rect") is not None and action.get("location") is not None:
+                    action.pop("location", None)
+                    changed = True
+
+    return data, changed
+
+
+def ensure_sanitized_copilot_file(
+    path: Path,
+    *,
+    cache_dir: Path | None = None,
+    resource_dirs: list[Path] | None = None,
+) -> Path:
+    """Validate and auto-fix known MaaCore-rejected fields in a copilot JSON file."""
+    if not path.is_file():
+        return path
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return path
+    if not isinstance(data, dict):
+        return path
+    sanitized, changed = sanitize_copilot_data(data, resource_dirs=resource_dirs)
+    if not changed:
+        return path
+    text = json.dumps(sanitized, ensure_ascii=False, indent=2)
+    in_core_resource = any(
+        res_dir.resolve() in path.resolve().parents
+        for res_dir in (resource_dirs or [])
+        if res_dir.exists()
+    )
+    if not in_core_resource or cache_dir is None:
+        try:
+            path.write_text(text, encoding="utf-8")
+            return path
+        except OSError:
+            if cache_dir is None:
+                return path
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out = cache_dir / f"sanitized-{path.name}"
+        out.write_text(text, encoding="utf-8")
+        return out
+    except OSError:
+        return path
+
+
 def resolve_stage_code(stage_name: str, resource_dirs: list[Path] | None = None) -> str:
     sid = (stage_name or "").strip()
     if not sid:
@@ -88,13 +257,13 @@ def resolve_stage_code(stage_name: str, resource_dirs: list[Path] | None = None)
 
 
 def resolve(code: str, cache_dir: Path, resource_dirs: list[Path] | None = None) -> tuple[Path, CopilotInfo]:
-    """Resolve a single mystery code or local path to a JSON file + extracted metadata."""
+    """Resolve a single mystery code or local path to a sanitized JSON file + extracted metadata."""
     raw = (code or "").strip()
     if not raw:
         raise CopilotResolveError("作业路径或神秘代码不能为空。")
     copilot_id = extract_copilot_id(raw)
     if copilot_id is not None:
-        path = _download_copilot(copilot_id, cache_dir)
+        path = _download_copilot(copilot_id, cache_dir, resource_dirs=resource_dirs)
         info = _parse_copilot_metadata(path, resource_dirs=resource_dirs)
         info.source = "prts.plus"
         info.upstream_id = copilot_id
@@ -102,9 +271,23 @@ def resolve(code: str, cache_dir: Path, resource_dirs: list[Path] | None = None)
     candidate = Path(raw)
     if not candidate.exists():
         raise CopilotResolveError(f"作业文件不存在：{raw}")
-    info = _parse_copilot_metadata(candidate, resource_dirs=resource_dirs)
+    clean_path = ensure_sanitized_copilot_file(candidate, cache_dir=cache_dir, resource_dirs=resource_dirs)
+    info = _parse_copilot_metadata(clean_path, resource_dirs=resource_dirs)
     info.source = "local"
-    return candidate, info
+    return clean_path, info
+
+
+def _expand_difficulty_items(path: Path, info: CopilotInfo, fallback_id: int | str) -> list[CopilotSetItem]:
+    stage_code = info.stage_code or info.title or info.stage_name or str(fallback_id)
+    diff = int(info.difficulty or 0)
+    if diff == 2:
+        return [CopilotSetItem(path=str(path), stage_code=stage_code, is_raid=True, info=info)]
+    if diff == 3:
+        return [
+            CopilotSetItem(path=str(path), stage_code=stage_code, is_raid=False, info=info),
+            CopilotSetItem(path=str(path), stage_code=stage_code, is_raid=True, info=info),
+        ]
+    return [CopilotSetItem(path=str(path), stage_code=stage_code, is_raid=False, info=info)]
 
 
 def resolve_entry(code: str, cache_dir: Path, resource_dirs: list[Path] | None = None) -> dict[str, Any]:
@@ -124,12 +307,11 @@ def resolve_entry(code: str, cache_dir: Path, resource_dirs: list[Path] | None =
                 num_id = int(cid)
             except (TypeError, ValueError):
                 continue
-            path = _download_copilot(num_id, cache_dir)
+            path = _download_copilot(num_id, cache_dir, resource_dirs=resource_dirs)
             info = _parse_copilot_metadata(path, resource_dirs=resource_dirs)
             info.source = "prts.plus"
             info.upstream_id = num_id
-            stage_code = info.stage_code or info.title or info.stage_name or str(num_id)
-            items.append(CopilotSetItem(path=str(path), stage_code=stage_code, info=info))
+            items.extend(_expand_difficulty_items(path, info, num_id))
         if not items:
             raise CopilotResolveError(f"作业集 #{set_id} 未解析到有效作业。")
         return {
@@ -177,11 +359,15 @@ def _fetch_copilot_set(set_id: int) -> dict[str, Any]:
     return data
 
 
-def _download_copilot(copilot_id: int, cache_dir: Path) -> Path:
+def _download_copilot(
+    copilot_id: int,
+    cache_dir: Path,
+    resource_dirs: list[Path] | None = None,
+) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / f"maa-prts-{copilot_id}.json"
     if target.exists() and target.stat().st_size > 0:
-        return target
+        return ensure_sanitized_copilot_file(target, cache_dir=cache_dir, resource_dirs=resource_dirs)
     wrapper = _fetch_json(PRTS_PLUS_API.format(id=copilot_id))
     status_code = wrapper.get("status_code")
     if status_code is not None and int(status_code) != 200:
@@ -202,6 +388,8 @@ def _download_copilot(copilot_id: int, cache_dir: Path) -> Path:
         copilot_json = content
     else:
         raise CopilotResolveError(f"作业 #{copilot_id} content 字段类型未知。")
+    if isinstance(copilot_json, dict):
+        copilot_json, _ = sanitize_copilot_data(copilot_json, resource_dirs=resource_dirs)
     target.write_text(
         json.dumps(copilot_json, ensure_ascii=False, indent=2),
         encoding="utf-8",

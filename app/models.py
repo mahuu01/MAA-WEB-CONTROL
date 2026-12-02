@@ -204,6 +204,7 @@ class CopilotInfo(BaseModel):
 class CopilotSetItem(BaseModel):
     path: str
     stage_code: str = ""
+    is_raid: bool = False
     info: CopilotInfo
 
 

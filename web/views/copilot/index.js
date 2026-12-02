@@ -514,7 +514,7 @@ function appendResolvedSingleTask(path, info) {
   if (!path) return false;
   const name = info?.stage_code || info?.title || info?.stage_name || basenameWithoutExt(path) || "未命名";
   if (!COPILOT_STATE.tasks.some((item) => item.path === path)) {
-    COPILOT_STATE.tasks.push({ name, path, raid: false, checked: true });
+    COPILOT_STATE.tasks.push({ name, path, raid: info?.difficulty === 2, checked: true });
     persistCopilotState();
     return true;
   }
@@ -549,7 +549,7 @@ async function triggerCopilotResolve(text, options = {}) {
     COPILOT_STATE.tasks = result.items.map((item) => ({
       name: item.stage_code || item.info?.stage_code || item.info?.title || item.info?.stage_name || basenameWithoutExt(item.path) || "未命名",
       path: item.path,
-      raid: false,
+      raid: Boolean(item.is_raid),
       checked: true,
     }));
     COPILOT_STATE.resolvedPath = "";
@@ -783,7 +783,7 @@ async function pasteCopilotSet() {
           COPILOT_STATE.tasks.push({
             name: item.stage_code || item.info?.stage_code || item.info?.title || item.info?.stage_name || basenameWithoutExt(item.path) || "未命名",
             path: item.path,
-            raid: false,
+            raid: Boolean(item.is_raid),
             checked: true,
           });
           added += 1;

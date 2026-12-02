@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
 from .capabilities import build_capabilities
-from .copilot_resolver import CopilotResolveError, is_online_copilot_ref, resolve as resolve_copilot, resolve_entry as resolve_copilot_entry
+from .copilot_resolver import CopilotResolveError, ensure_sanitized_copilot_file, is_online_copilot_ref, resolve as resolve_copilot, resolve_entry as resolve_copilot_entry, sanitize_copilot_data
 from .default_profiles import complete_profile_tasks
 from .diagnostics import build_log_archive
 from .events import EventBus
@@ -441,6 +441,8 @@ def create_api_router(
             content = json.loads(request.content)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail=f"不是合法的作业 JSON：{exc}") from exc
+        if isinstance(content, dict):
+            content, _ = sanitize_copilot_data(content, resource_dirs=_copilot_resource_dirs(runner))
         target_dir = (project_root / "data" / "copilot_upload") if project_root else Path("data/copilot_upload")
         target_dir.mkdir(parents=True, exist_ok=True)
         safe_name = Path(request.name or "copilot.json").name
@@ -650,19 +652,24 @@ def _resolve_copilot_request_sync(
     resource_dirs: list[Path],
 ) -> CopilotStartRequest:
     updated = request.model_copy(deep=True)
-    if updated.filename and is_online_copilot_ref(updated.filename):
-        resolved = resolve_copilot_entry(updated.filename, cache_dir, resource_dirs)
-        if resolved.get("is_set"):
-            items = resolved.get("items") or []
-            updated.filename = ""
-            updated.copilot_list = [
-                CopilotListItem(filename=item.path, stage_name=item.stage_code, is_raid=False)
-                for item in items
-            ]
-            if len(updated.copilot_list) > 1:
-                updated.formation = True
+    if updated.filename:
+        if is_online_copilot_ref(updated.filename):
+            resolved = resolve_copilot_entry(updated.filename, cache_dir, resource_dirs)
+            if resolved.get("is_set"):
+                items = resolved.get("items") or []
+                updated.filename = ""
+                updated.copilot_list = [
+                    CopilotListItem(filename=item.path, stage_name=item.stage_code, is_raid=bool(item.is_raid))
+                    for item in items
+                ]
+                if len(updated.copilot_list) > 1:
+                    updated.formation = True
+            else:
+                updated.filename = resolved["path"]
         else:
-            updated.filename = resolved["path"]
+            updated.filename = str(ensure_sanitized_copilot_file(
+                Path(updated.filename), cache_dir=cache_dir, resource_dirs=resource_dirs
+            ))
     if updated.copilot_list:
         expanded: list[CopilotListItem] = []
         for item in updated.copilot_list:
@@ -673,7 +680,7 @@ def _resolve_copilot_request_sync(
                         expanded.append(CopilotListItem(
                             filename=sub.path,
                             stage_name=sub.stage_code,
-                            is_raid=item.is_raid,
+                            is_raid=bool(sub.is_raid or item.is_raid),
                         ))
                 else:
                     info = resolved["info"]
@@ -684,7 +691,10 @@ def _resolve_copilot_request_sync(
                         is_raid=item.is_raid,
                     ))
             else:
-                expanded.append(item)
+                clean = str(ensure_sanitized_copilot_file(
+                    Path(item.filename), cache_dir=cache_dir, resource_dirs=resource_dirs
+                )) if item.filename else item.filename
+                expanded.append(item.model_copy(update={"filename": clean}))
         updated.copilot_list = expanded
     if updated.paradox_list:
         expanded_p: list[str] = []
@@ -696,7 +706,9 @@ def _resolve_copilot_request_sync(
                 else:
                     expanded_p.append(resolved["path"])
             else:
-                expanded_p.append(entry)
+                expanded_p.append(str(ensure_sanitized_copilot_file(
+                    Path(entry), cache_dir=cache_dir, resource_dirs=resource_dirs
+                )) if entry else entry)
         updated.paradox_list = expanded_p
     return updated
 
@@ -712,9 +724,9 @@ async def _start_copilot(
     try:
         resolved_req = request
         if cache_dir is not None and (
-            (request.filename and is_online_copilot_ref(request.filename))
-            or any(item.filename and is_online_copilot_ref(item.filename) for item in request.copilot_list)
-            or any(entry and is_online_copilot_ref(entry) for entry in request.paradox_list)
+            bool(request.filename)
+            or bool(request.copilot_list)
+            or bool(request.paradox_list)
         ):
             resolved_req = await asyncio.to_thread(
                 _resolve_copilot_request_sync,
