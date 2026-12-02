@@ -500,7 +500,13 @@ class OfficialMaaAdapter:
         if msg_name in SUB_TASK_EVENTS:
             if self._log_service is not None:
                 self._append_sub_task_log(msg_name, details, detail)
+            elif msg_name == "SubTaskError":
+                formatted = _format_sub_task_error(details)
+                if formatted is not None:
+                    detail["error_text"] = formatted[0]
             event_type, text, level = SUB_TASK_EVENTS[msg_name]
+            if msg_name == "SubTaskError" and isinstance(detail.get("error_text"), str) and detail["error_text"]:
+                text = detail["error_text"]
             return [EventRecord.now(event_type, text, level=level, detail=detail)]
 
         # ── SubTaskExtraInfo (20003): "what" in JSON is the actual sub-type ───
@@ -579,10 +585,12 @@ class OfficialMaaAdapter:
                 self._log_service.append(text, color_key=color, raw=raw_detail)
             return
         if what == "SubTaskError":
-            if _sub_task_name(details) == "ProcessTask":
+            formatted = _format_sub_task_error(details)
+            if formatted is None:
                 return
-            text = _sub_task_message(details, "任务出错")
-            self._log_service.append(text, color_key="ErrorLogBrush", weight="Bold", raw=raw_detail)
+            text, color_key = formatted
+            raw_detail["error_text"] = text
+            self._log_service.append(text, color_key=color_key, weight="Bold", raw=raw_detail)
 
     def _append_extra_info_log(self, extra_what: str, details: Any, raw_detail: dict[str, Any]) -> None:  # noqa: C901
         # SubTaskExtraInfo JSON: {"taskchain":..., "what":"StageDrops", "details":{...}}
@@ -866,16 +874,43 @@ class OfficialMaaAdapter:
             selected = d.get("selected", "")
             group = d.get("group_name", "")
             text = f"{group} => {selected}" if group and group != selected else selected
-            ls.append(f"已选干员: {text}", color_key="MessageLogBrush", raw=raw_detail)
+            ls.append(f"选择干员: {text}", color_key="MessageLogBrush", raw=raw_detail)
             return
 
         if extra_what == "BattleFormationOperUnavailable":
             oper = d.get("oper_name", "")
             req_type = d.get("requirement_type", "")
-            _TYPE_NAMES = {"elite": "精英化", "level": "等级", "skill_level": "技能等级", "module": "模组"}
+            _TYPE_NAMES = {
+                "elite": "精英化不足",
+                "level": "等级不足",
+                "skill_level": "技能等级不足",
+                "module": "所需模组未解锁",
+            }
             req_label = _TYPE_NAMES.get(req_type, req_type)
             color = "ErrorLogBrush" if req_type == "elite" else "WarningLogBrush"
-            ls.append(f"干员条件不满足: {oper} ({req_label})", color_key=color, raw=raw_detail)
+            ls.append(f"干员不可用: {oper}, 原因: {req_label}", color_key=color, raw=raw_detail)
+            return
+
+        if extra_what == "BattleFormationOperboxMatched":
+            matched = d.get("matched_groups") or []
+            lines = ["预匹配的干员（组）："]
+            for grp in matched:
+                if isinstance(grp, dict):
+                    gn = grp.get("group_name", "")
+                    on = grp.get("oper_name", "")
+                    lines.append(f"{gn} => {on}")
+            ls.append("\n".join(lines), color_key="InfoLogBrush", raw=raw_detail)
+            return
+
+        if extra_what == "BattleFormationOperbox1Unmatched":
+            gn = d.get("group_name", "未知干员组")
+            may = d.get("may_borrow_oper", "")
+            ls.append(
+                f"干员（组） {gn} 没有匹配的干员，需要借助战"
+                + (f"（预匹配建议 {may}，实际按助战列表选择）" if may else ""),
+                color_key="WarningLogBrush",
+                raw=raw_detail,
+            )
             return
 
         if extra_what == "CopilotAction":
@@ -883,22 +918,23 @@ class OfficialMaaAdapter:
             if doc:
                 doc_color = d.get("doc_color") or "MessageLogBrush"
                 ls.append(doc, color_key=doc_color, raw=raw_detail)
-            action = d.get("action", "")
+            action = str(d.get("action", "") or "")
+            action_label = COPILOT_ACTION_NAMES.get(action, action)
             target = d.get("target", "")
-            step_text = f"当前步骤: {action}" + (f" ({target})" if target else "")
+            step_text = f"当前步骤: {action_label}" + (f" {target}" if target else "")
             ls.append(step_text, color_key="MessageLogBrush", raw=raw_detail)
             elapsed = d.get("elapsed_time")
             if elapsed is not None:
                 try:
                     t = int(elapsed)
                     if t >= 0:
-                        ls.append(f"已用时: {t}s", color_key="MessageLogBrush", raw=raw_detail)
+                        ls.append(f"当前计时器: {t}ms", color_key="MessageLogBrush", raw=raw_detail)
                 except (ValueError, TypeError):
                     pass
             return
 
         if extra_what == "CopilotListLoadTaskFileSuccess":
-            ls.append(f"解析 {d.get('file_name', '')}[{d.get('stage_name', '')}] 成功",
+            ls.append(f"载入作业 {d.get('file_name', '')}[{d.get('stage_name', '')}] 成功",
                       color_key="MessageLogBrush", raw=raw_detail)
             return
 
@@ -913,11 +949,15 @@ class OfficialMaaAdapter:
             return
 
         if extra_what == "SSSGamePass":
-            ls.append("保全导航通过！", color_key="RareOperatorLogBrush", weight="Bold", raw=raw_detail)
+            ls.append("保全通关啦！", color_key="RareOperatorLogBrush", weight="Bold", raw=raw_detail)
             return
 
         if extra_what == "UnsupportedLevel":
-            ls.append(f"不支持的关卡: {d.get('level', '')}", color_key="ErrorLogBrush", raw=raw_detail)
+            ls.append(
+                f"不支持的关卡: {d.get('level', '')}，请检查关卡名或更新资源版本！",
+                color_key="ErrorLogBrush",
+                raw=raw_detail,
+            )
             return
 
         # ── 生息演算 ──────────────────────────────────────────────────────────
@@ -1275,8 +1315,112 @@ def _facility_name(details: Any) -> str:
     return FACILITY_DISPLAY_NAMES.get(text, text)
 
 
+COPILOT_ACTION_NAMES = {
+    "Deploy": "部署",
+    "Skill": "使用技能",
+    "UseSkill": "使用技能",
+    "Retreat": "撤退",
+    "SpeedUp": "切换倍速",
+    "SwitchSpeed": "切换倍速",
+    "BulletTime": "进入子弹时间",
+    "SkillUsage": "切换技能用法",
+    "Output": "打印描述内容",
+    "SkillDaemon": "开始挂机",
+    "DoNothing": "开始挂机",
+    "ResetStopwatch": "重置全局计时器",
+    "MoveCamera": "移动相机",
+    "Click": "点击",
+    "Swipe": "滑动",
+    "DrawCard": "调配干员",
+    "CheckIfStartOver": "检查是否重开",
+    "SetUnitLocation": "设置单位坐标",
+}
+
+_WHY_LOCALIZATION = {
+    "recognition error": "识别错误",
+    "refresh count reached the limit": "刷新次数已达上限",
+    "UnknownStage": "未知关卡",
+    "NotThreeStars": "未三星通关",
+    "UnknownTimes": "未知次数",
+    "UnknownDropType": "未知掉落类型",
+    "UnknownDrops": "未知掉落",
+}
+
+
 def _sub_task_message(details: Any, prefix: str) -> str:
     return f"{prefix}: {_sub_task_name(details)}"
+
+
+def _format_sub_task_error(details: Any) -> tuple[str, str] | None:
+    """Format SubTaskError into Windows-parity Chinese diagnostics (mirrors AsstProxy.ProcSubTaskError)."""
+    if not isinstance(details, dict):
+        return ("任务出错", "ErrorLogBrush")
+    subtask = str(details.get("subtask") or _sub_task_name(details) or "")
+    what = str(details.get("what") or "")
+    why = str(details.get("why") or "")
+    inner = details.get("details") if isinstance(details.get("details"), dict) else {}
+
+    if subtask == "ProcessTask":
+        if what == "UnknownTask":
+            tasks = [str(t) for t in (inner.get("tasks") or []) if t]
+            return (f"任务链中存在未知任务: {', '.join(tasks) or '未知'}（请检查资源版本是否匹配）", "ErrorLogBrush")
+        if str(details.get("taskchain") or "") == "Mall" and "VisitBegin" in (details.get("first") or []):
+            return ("访问好友基建出错，已继续执行", "WarningLogBrush")
+        return None
+
+    if subtask == "BattleFormationTask":
+        if why == "OperatorMissing":
+            opers_map = inner.get("opers")
+            missing_lines: list[str] = []
+            if isinstance(opers_map, dict):
+                for group_name, opers in opers_map.items():
+                    if isinstance(opers, list) and len(opers) > 1:
+                        names = [str(o.get("name", "")) for o in opers if isinstance(o, dict) and o.get("name")]
+                        missing_lines.append(f"{group_name} => {' / '.join(names)}")
+                    else:
+                        missing_lines.append(str(group_name))
+            missing_text = "\n".join(missing_lines) if missing_lines else "（未上报具体干员）"
+            msg = (
+                "以下干员组内的干员均未拥有（每组只需其一）或未达到作业要求：\n"
+                f"{missing_text}\n"
+                "「特别关注」可能影响干员识别，若实际已拥有，可移除「特别关注」后重试，或关闭「自动编队」手动补充；"
+                "若确实未拥有，仅缺一组时可使用「借助战」，缺两组以上请更换作业；"
+                "若低星干员仅作工具人且提示要求精英化，可勾选「忽略干员属性要求」重试。"
+            )
+            return (msg, "ErrorLogBrush")
+        return (f"自动编队失败: {why or what or '未知原因'}", "ErrorLogBrush")
+
+    if subtask == "CopilotTask":
+        if what == "CopilotFileReadError":
+            return ("读取作业文件失败！请检查作业 JSON 格式或练度配置。", "ErrorLogBrush")
+        if what == "CopilotStageNotSupported":
+            stage_name = str(inner.get("stage_name") or "")
+            return (f"不支持的关卡 {stage_name}，如果是新活动的关卡，请等待地图资源更新后再使用自动战斗。", "ErrorLogBrush")
+        if what == "UserAdditionalOperInvalid":
+            oper_name = str(inner.get("name") or "")
+            return (f"追加自定干员名称无效: {oper_name}，请检查拼写。", "ErrorLogBrush")
+        if what == "OperboxDataParseFailed":
+            return ("干员识别数据解析失败。", "ErrorLogBrush")
+        detail_hint = what or why
+        return (f"自动战斗任务出错: {detail_hint}" if detail_hint else "自动战斗任务出错", "ErrorLogBrush")
+
+    if subtask == "StartGameTask":
+        return ("启动游戏客户端失败", "ErrorLogBrush")
+    if subtask == "StopGameTask":
+        return ("关闭游戏客户端失败", "ErrorLogBrush")
+    if subtask == "AutoRecruitTask":
+        why_zh = _WHY_LOCALIZATION.get(why, why or "发生错误")
+        return (f"自动公招出错: {why_zh}，已返回", "ErrorLogBrush")
+    if subtask == "RecognizeDrops":
+        return ("掉落识别出错", "ErrorLogBrush")
+    if subtask == "CheckStageValid":
+        return ("当前关卡不可用或未开放", "ErrorLogBrush")
+    if subtask == "ReportToPenguinStats":
+        why_zh = _WHY_LOCALIZATION.get(why, why or "上报失败")
+        return (f"企鹅物流数据上报失败 ({why_zh})，已跳过", "WarningLogBrush")
+
+    suffix = " / ".join(part for part in (what, why) if part)
+    return (f"任务出错: {subtask} ({suffix})" if suffix else f"任务出错: {subtask}", "ErrorLogBrush")
 
 
 def _sub_task_name(details: Any) -> str:

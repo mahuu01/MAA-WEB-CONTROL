@@ -601,5 +601,52 @@ class OfficialMaaAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FakeAsst.instances[0].image_sizes, [SCREENSHOT_BUFFER_SIZE])
 
 
+    async def test_copilot_subtask_error_diagnostics(self) -> None:
+        events = EventBus()
+        log_service = MaaLogService(events)
+        with tempfile.TemporaryDirectory() as directory:
+            core_dir = Path(directory) / "core"
+            core_dir.mkdir()
+            FakeAsst.instances.clear()
+            adapter = OfficialMaaAdapter(
+                core_dir=core_dir,
+                user_dir=Path(directory) / "user",
+                asst_cls=FakeAsst,
+                events=events,
+                log_service=log_service,
+                poll_interval=0,
+            )
+            await adapter.connect(Profile(name="daily"))
+            cb = FakeAsst.instances[0].callback
+            # 1) BattleFormationTask OperatorMissing
+            cb(20000, json.dumps({
+                "subtask": "BattleFormationTask",
+                "taskchain": "Copilot",
+                "why": "OperatorMissing",
+                "details": {"opers": {"安德切尔": [{"name": "安德切尔", "reason": "Missing"}]}},
+            }).encode("utf-8"), None)
+            # 2) CopilotTask CopilotFileReadError
+            cb(20000, json.dumps({
+                "subtask": "CopilotTask",
+                "taskchain": "Copilot",
+                "what": "CopilotFileReadError",
+                "details": {},
+            }).encode("utf-8"), None)
+            # 3) CopilotAction Chinese localization
+            cb(20003, json.dumps({
+                "what": "CopilotAction",
+                "taskchain": "Copilot",
+                "details": {"action": "Deploy", "target": "克洛丝"},
+            }).encode("utf-8"), None)
+            await asyncio.sleep(0)
+
+        log_items = [e for e in events.recent() if e.type == "maa.log.item"]
+        self.assertTrue(any("安德切尔" in e.message and "特别关注" in e.message for e in log_items))
+        self.assertTrue(any("读取作业文件失败" in e.message for e in log_items))
+        self.assertTrue(any("当前步骤: 部署 克洛丝" in e.message for e in log_items))
+        err_events = [e for e in events.recent() if e.type == "maa.sub_task.error"]
+        self.assertTrue(any("安德切尔" in e.message for e in err_events))
+
+
 if __name__ == "__main__":
     unittest.main()

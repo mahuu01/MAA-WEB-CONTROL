@@ -13,6 +13,7 @@ function addLogItem(item) {
   state.logs.push(event);
   state.logs = state.logs.slice(-1000);
   if (rawLogExpanded) renderRawLogs();
+  if (event.type === "maa.sub_task.error") notifySubTaskErrorEvent(event);
   if (event.type?.startsWith("maa.task_chain.")) notifyTaskChainEvent(event);
   if (event.type?.startsWith("maa.log.")) {
     handleMaaLogEvent(event);
@@ -25,6 +26,13 @@ function addLogItem(item) {
 
 // 小工具/自动战斗直接驱动 adapter，不经过 runner 状态机，
 // 只能靠 MaaCore 的任务链事件判断「跑完了没有」。
+function notifySubTaskErrorEvent(event) {
+  const at = Date.parse(event.ts);
+  const stamp = Number.isNaN(at) ? Date.now() : at;
+  const text = event.detail?.error_text || event.message || "";
+  if (text && typeof onCopilotSubTaskError === "function") onCopilotSubTaskError(text, stamp);
+}
+
 function notifyTaskChainEvent(event) {
   const finished = ["maa.task_chain.completed", "maa.task_chain.stopped", "maa.task_chain.error"].includes(event.type);
   if (!finished) return;

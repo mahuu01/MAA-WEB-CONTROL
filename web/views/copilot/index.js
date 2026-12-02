@@ -77,6 +77,7 @@ let COPILOT_OPTIONS = null;
 let copilotWired = false;
 let copilotImportMode = false;
 let copilotLaunchedAt = 0;
+let copilotLastSubTaskError = "";
 const copilotExpandedFolders = {};
 
 function restoreCopilotState() {
@@ -283,11 +284,21 @@ function syncCopilotRunState(runnerState = state.runnerState, shouldRender = tru
   }
 }
 
+// 由 shared/logEvents.js 在收到 maa.sub_task.error 时调用。
+function onCopilotSubTaskError(message, stamp) {
+  if (stamp < copilotLaunchedAt) return;
+  if (message) copilotLastSubTaskError = message;
+}
+
 // 由 shared/logEvents.js 在收到 maa.task_chain.* 时调用。
 function onCopilotChainEvent(type, stamp) {
   if (!COPILOT_STATE.launching || stamp < copilotLaunchedAt) return;
   COPILOT_STATE.launching = false;
-  if (type === "maa.task_chain.error") COPILOT_STATE.startError = "任务链执行失败，详见运行日志。";
+  if (type === "maa.task_chain.error") {
+    const errText = copilotLastSubTaskError || "任务链执行失败，详见运行日志。";
+    COPILOT_STATE.startError = errText;
+    if (typeof showNotice === "function") showNotice(errText.split("\n").slice(0, 2).join(" "), "error");
+  }
   syncCopilotRunState(state.runnerState);
   if (state.currentView === "copilot") renderCopilotView();
 }
@@ -620,6 +631,7 @@ async function runCopilotAction(action, payload = {}) {
   const persistedAction = ["pasteTask", "pasteSet", "addTask", "clearTasks", "deleteTask", "selectTask"].includes(action);
   if (action === "start") {
     copilotLaunchedAt = Date.now();
+    copilotLastSubTaskError = "";
     COPILOT_STATE.launching = true;
     COPILOT_STATE.filePopupOpen = false;
     syncCopilotRunState(state.runnerState);
