@@ -257,7 +257,11 @@ function renderCopilotInfoBlock() {
   const operNames = opers
     .map((oper) => (typeof oper === "string" ? oper : `${oper?.name || ""}${oper?.skill ? ` ${oper.skill}技` : ""}`))
     .filter(Boolean);
+  const listConflictTip = !isSetInfo && COPILOT_STATE.useCopilotList && checkedCopilotTasks().length > 0
+    ? '<div class="copilotInfoDetail">提示：当前已勾选「多作业模式」，点击开始将按右侧作业列表执行（取消勾选「多作业模式」可单独运行此作业）。</div>'
+    : "";
   const detailRows = [
+    listConflictTip,
     info.details ? `<div class="copilotInfoDetail">${escapeHtml(truncate(info.details, 120))}</div>` : "",
     operNames.length ? `<div class="copilotInfoOpers">${operNames.slice(0, 12).map((name) => `<span>${escapeHtml(name)}</span>`).join("")}${operNames.length > 12 ? `<span class="more">+${operNames.length - 12}</span>` : ""}</div>` : ""
   ].join("");
@@ -420,8 +424,9 @@ async function onCopilotClick(event) {
   if (file) {
     COPILOT_STATE.filename = file.dataset.copilotFile;
     COPILOT_STATE.filePopupOpen = false;
+    COPILOT_STATE.startError = "";
     persistCopilotState();
-    scheduleCopilotResolve();
+    scheduleCopilotResolve({ autoAdd: true });
     renderCopilotView();
     return;
   }
@@ -442,6 +447,7 @@ function onCopilotChange(event) {
   if (!COPILOT_STATE.idle) return;
   const field = event.target.dataset.copilotField;
   if (field) {
+    COPILOT_STATE.startError = "";
     COPILOT_STATE[field] = event.target.type === "checkbox" ? event.target.checked : event.target.value;
     normalizeCopilotState();
     persistCopilotState();
@@ -464,9 +470,10 @@ function onCopilotChange(event) {
 function onCopilotInput(event) {
   if (!COPILOT_STATE.idle) return;
   if (event.target.id === "copilotFilenameInput") {
+    COPILOT_STATE.startError = "";
     COPILOT_STATE.filename = event.target.value;
     persistCopilotState();
-    scheduleCopilotResolve();
+    scheduleCopilotResolve({ autoAdd: false });
   }
   if (event.target.id === "copilotTaskNameInput") {
     COPILOT_STATE.taskName = event.target.value.replace(/[:',.()|[\]?，。【】{}；：]/g, "").trim();
@@ -476,29 +483,48 @@ function onCopilotInput(event) {
 
 let copilotResolveTimer = 0;
 let copilotResolveSeq = 0;
+let copilotAutoAddToList = false;
 
-function scheduleCopilotResolve() {
+function scheduleCopilotResolve(options = {}) {
   clearTimeout(copilotResolveTimer);
-  // 输入一变，上一次的解析结果立刻作废，否则「换作业后马上点开始」会跑旧作业。
+  // 输入一变，上一次的解析结果和旧报错立刻作废，否则会遮挡新结果或跑旧作业。
+  COPILOT_STATE.startError = "";
   COPILOT_STATE.resolvedPath = "";
   COPILOT_STATE.resolvedInfo = null;
+  copilotAutoAddToList = Boolean(options.autoAdd);
   const text = (COPILOT_STATE.filename || "").trim();
   if (!text) {
     COPILOT_STATE.resolvedInfo = null;
     COPILOT_STATE.resolvedPath = "";
     COPILOT_STATE.resolveError = "";
     COPILOT_STATE.resolveBusy = false;
+    copilotAutoAddToList = false;
     renderCopilotView();
     return;
   }
+  const delay = options.immediate ? 0 : 350;
   copilotResolveTimer = setTimeout(() => {
-    triggerCopilotResolve(text).catch(() => {});
-  }, 350);
+    const autoAdd = copilotAutoAddToList;
+    copilotAutoAddToList = false;
+    triggerCopilotResolve(text, { autoAdd }).catch(() => {});
+  }, delay);
 }
 
-async function triggerCopilotResolve(text) {
+function appendResolvedSingleTask(path, info) {
+  if (!path) return false;
+  const name = info?.stage_code || info?.title || info?.stage_name || basenameWithoutExt(path) || "未命名";
+  if (!COPILOT_STATE.tasks.some((item) => item.path === path)) {
+    COPILOT_STATE.tasks.push({ name, path, raid: false, checked: true });
+    persistCopilotState();
+    return true;
+  }
+  return false;
+}
+
+async function triggerCopilotResolve(text, options = {}) {
   if (typeof api !== "function") return;
   const seq = ++copilotResolveSeq;
+  COPILOT_STATE.startError = "";
   COPILOT_STATE.resolveBusy = true;
   COPILOT_STATE.resolveError = "";
   refreshCopilotInfoBlock();
@@ -550,6 +576,23 @@ async function triggerCopilotResolve(text) {
       persistCopilotState();
       const input = document.getElementById("copilotFilenameInput");
       if (input && document.activeElement !== input) input.value = result.path;
+    }
+    if (COPILOT_STATE.useCopilotList) {
+      if (options.autoAdd && result.path) {
+        const added = appendResolvedSingleTask(result.path, result.info);
+        if (added) showNotice(`已添加到作业列表：${result.info.stage_code || result.info.title || basenameWithoutExt(result.path)}`, "success");
+        renderCopilotView();
+        return;
+      }
+      if (!COPILOT_STATE.tasks.length) {
+        // 右侧列表为空时（常见于用完作业集清空后改跑单作业），自动退出多作业模式避免点开始报错。
+        COPILOT_STATE.useCopilotList = false;
+        persistCopilotState();
+        renderCopilotView();
+        return;
+      }
+      renderCopilotView();
+      return;
     }
   } else {
     COPILOT_STATE.resolvedInfo = null;
@@ -690,7 +733,7 @@ async function uploadCopilotFiles(files) {
     COPILOT_STATE.filename = uploaded[0].path;
     COPILOT_STATE.resolvedPath = uploaded[0].path;
     showNotice(`已上传作业：${uploaded[0].name}`, "success");
-    scheduleCopilotResolve();
+    scheduleCopilotResolve({ autoAdd: COPILOT_STATE.useCopilotList, immediate: true });
   }
   persistCopilotState();
   renderCopilotView();
@@ -713,8 +756,9 @@ async function readClipboardText() {
 async function pasteCopilotText() {
   const text = await readClipboardText();
   if (!text.trim()) return;
+  COPILOT_STATE.startError = "";
   COPILOT_STATE.filename = text.trim();
-  scheduleCopilotResolve();
+  scheduleCopilotResolve({ autoAdd: COPILOT_STATE.useCopilotList, immediate: true });
 }
 
 // 作业集：支持 prts://s<id>、maa://<id>s 或多行/分号分隔的单作业神秘代码，逐条解析下载后加入作业列表。
@@ -777,6 +821,11 @@ function copilotUnavailable() {
 
 async function fireCopilotStart() {
   if (typeof api !== "function") return;
+  if (COPILOT_STATE.useCopilotList && COPILOT_STATE.tab !== 1 && !checkedCopilotTasks().length && copilotFilePath()) {
+    COPILOT_STATE.useCopilotList = false;
+    persistCopilotState();
+    renderCopilotView();
+  }
   const job = copilotStartPayload();
   if (!job.filename && !(job.copilot_list && job.copilot_list.length) && !(job.list && job.list.length)) {
     COPILOT_STATE.launching = false;
