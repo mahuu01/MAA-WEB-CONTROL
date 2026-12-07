@@ -17,6 +17,7 @@ from .image_codec import encode_log_preview
 from .inference import prepare_inference, read_inference_config
 from .logs import MaaLogService
 from .models import AppendCall, EventRecord, InferenceConfig, Profile
+from .minitouch_overlay import ensure_minitouch_overlay
 from .resource_paths import normalize_client_type, resource_incremental_roots
 from .runner import DryRunMaaAdapter, MaaAdapter
 
@@ -399,6 +400,10 @@ class OfficialMaaAdapter:
             return False
         for root in resource_incremental_roots(self._core_dir, profile.adb.client_type):
             if not asst_cls.load(self._core_dir, incremental_path=root):
+                return False
+        overlay_root = ensure_minitouch_overlay(self._core_dir, self._user_dir)
+        if overlay_root is not None:
+            if not asst_cls.load(self._core_dir, incremental_path=overlay_root):
                 return False
         self.resources_loaded = True
         return True
